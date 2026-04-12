@@ -10,6 +10,7 @@ ratatui = "0.30.0"
 rodio = { version = "0.22.2", features = ["symphonia-all"] }
 rustfft = "6.4.1"
 walkdir = "2.5.0"
+tui-file-explorer = "0.9.8"
 
 # Optimize for speed and reduce size on release builds
 [profile.release]

@@ -5,14 +5,17 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     symbols::Marker,
-    widgets::{Axis, Block, Borders, Chart, Dataset, Gauge, GraphType, Paragraph},
+    widgets::{
+        Axis, Block, Borders, Chart, Dataset, Gauge, GraphType, List, ListItem, ListState,
+        Paragraph,
+    },
 };
 
-use crate::app::App;
+use crate::app::{App, UiMode};
 
 const SPECTRUM_PERCENT: u16 = 65;
 const SPECTRUM_MIN_HEIGHT: u16 = 8;
-const FOOTER_ROWS: usize = 5;
+const FOOTER_ROWS: usize = 4;
 const FOOTER_ROW_HEIGHT: u16 = 3;
 const SPECTRUM_OVERLAY_DELTA: u64 = 6;
 const SPECTRUM_OVERLAY_THRESHOLD: u64 = 72;
@@ -41,6 +44,14 @@ pub fn render(frame: &mut Frame, app: &App) {
         return;
     }
 
+    match app.ui_mode() {
+        UiMode::Explorer => render_explorer(frame, app),
+        UiMode::Player => render_player(frame, app),
+    }
+}
+
+fn render_player(frame: &mut Frame, app: &App) {
+    let area = frame.area();
     let (spectrum_section, footer_sections) = split_layout(area);
 
     let spectrum_data = build_spectrum_chart_data(app, spectrum_section);
@@ -92,13 +103,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         .alignment(Alignment::Left);
     frame.render_widget(status_widget, footer_sections[2]);
 
-    let message_widget = Paragraph::new(app.message.as_str())
-        .block(Block::default().borders(Borders::ALL).title(" Message "))
-        .alignment(Alignment::Left);
-    frame.render_widget(message_widget, footer_sections[3]);
-
     let controls = format!(
-        "Left/Right: seek -/+{}s | Up/Down: volume +/-{}% | Space: play/pause | n: next | p: previous | q or Ctrl+C: quit",
+        "Left/Right: seek -/+{}s | Up/Down: volume +/-{}% | Space: play/pause | n: next | p: previous | l: explorer | q or Ctrl+C: quit",
         app.seek_step_seconds(),
         app.volume_step_percent()
     );
@@ -107,7 +113,83 @@ pub fn render(frame: &mut Frame, app: &App) {
         .block(Block::default().borders(Borders::ALL).title(" Controls "))
         .alignment(Alignment::Left)
         .style(Style::default().fg(Color::Gray));
-    frame.render_widget(help_widget, footer_sections[4]);
+    frame.render_widget(help_widget, footer_sections[3]);
+}
+
+fn render_explorer(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(4),
+            Constraint::Length(3),
+        ])
+        .split(area);
+
+    let path_widget = Paragraph::new(app.explorer_path().display().to_string())
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Explorer Path "),
+        )
+        .alignment(Alignment::Left)
+        .style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+    frame.render_widget(path_widget, sections[0]);
+
+    let explorer_entries = app.explorer_entries();
+    let items: Vec<ListItem> = if explorer_entries.is_empty() {
+        vec![ListItem::new("No directories or supported audio files")]
+    } else {
+        explorer_entries
+            .iter()
+            .map(|entry| {
+                let label = if entry.is_parent {
+                    "[..] parent directory".to_string()
+                } else if entry.is_dir {
+                    format!("[DIR] {}", entry.name)
+                } else {
+                    format!("[FILE] {}", entry.name)
+                };
+
+                ListItem::new(label)
+            })
+            .collect()
+    };
+
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title(" Explorer "))
+        .highlight_style(
+            Style::default()
+                .bg(Color::Yellow)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol(">> ");
+
+    let mut state = ListState::default();
+    if !explorer_entries.is_empty() {
+        let selected = app
+            .explorer_index()
+            .min(explorer_entries.len().saturating_sub(1));
+        state.select(Some(selected));
+    }
+    frame.render_stateful_widget(list, sections[1], &mut state);
+
+    let controls = "Up/Down: move | Left: parent | Right/Enter: open/select | Esc: return to player | q or Ctrl+C: quit";
+    let controls_widget = Paragraph::new(controls)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Explorer Controls "),
+        )
+        .alignment(Alignment::Left)
+        .style(Style::default().fg(Color::Gray));
+    frame.render_widget(controls_widget, sections[2]);
 }
 
 fn spectrum_chart_widget<'a>(chart_data: &'a SpectrumChartData) -> Chart<'a> {

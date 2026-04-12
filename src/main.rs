@@ -44,10 +44,12 @@ fn run() -> Result<()> {
 }
 
 fn parse_music_directory() -> Result<PathBuf> {
-    let directory = env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("usage: cargo run -- <music_directory>"))?;
+    let directory = match env::args_os().nth(1) {
+        Some(path) => PathBuf::from(path),
+        None => env::current_dir().context(
+            "failed to resolve current directory; pass one explicitly: cargo run -- <music_directory>",
+        )?,
+    };
 
     if !directory.exists() {
         return Err(anyhow!("directory does not exist: {}", directory.display()));
