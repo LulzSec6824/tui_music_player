@@ -10,3 +10,11 @@ ratatui = "0.30.0"
 rodio = { version = "0.22.2", features = ["symphonia-all"] }
 rustfft = "6.4.1"
 walkdir = "2.5.0"
+
+# Optimize for speed and reduce size on release builds
+[profile.release]
+opt-level = "s"  # Optimize for binary size
+strip = true  # Remove debug symbols
+lto = true  # Enables link to optimizations
+panic = "abort"  # Strip expensive panic clean-up logic
+codegen-units = 1  # Compile crates one after another so the compiler can optimize better
