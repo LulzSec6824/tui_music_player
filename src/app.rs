@@ -19,6 +19,9 @@ const INITIAL_VOLUME: f32 = 0.5;
 const SEEK_STEP_SECONDS: i64 = 5;
 const VOLUME_STEP: f32 = 0.05;
 const DEFAULT_BIN_COUNT: usize = 56;
+const SMOOTH_ATTACK: f32 = 0.58;
+const SMOOTH_DECAY: f32 = 0.26;
+const PEAK_FALLOFF: u64 = 2;
 
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -35,6 +38,8 @@ pub struct App {
     pub current_position: Duration,
     pub current_duration: Option<Duration>,
     pub latest_bars: Vec<u64>,
+    pub visual_bars: Vec<u64>,
+    pub peak_hold_bars: Vec<u64>,
     pub message: String,
     pub should_quit: bool,
     pub tick_rate: Duration,
@@ -46,6 +51,7 @@ impl App {
     pub fn new(directory: &Path, tick_rate: Duration) -> Result<Self> {
         let tracks = scan_tracks(directory)?;
         if tracks.is_empty() {
+            let zero_bars = vec![0; DEFAULT_BIN_COUNT];
             return Ok(Self {
                 tracks,
                 current_index: 0,
@@ -53,7 +59,9 @@ impl App {
                 volume: INITIAL_VOLUME,
                 current_position: Duration::ZERO,
                 current_duration: None,
-                latest_bars: vec![0; DEFAULT_BIN_COUNT],
+                latest_bars: zero_bars.clone(),
+                visual_bars: zero_bars.clone(),
+                peak_hold_bars: zero_bars,
                 message: format!("No supported audio files found in {}", directory.display()),
                 should_quit: false,
                 tick_rate,
@@ -95,6 +103,7 @@ impl App {
         }
 
         if !started {
+            let zero_bars = vec![0; DEFAULT_BIN_COUNT];
             return Ok(Self {
                 tracks,
                 current_index: 0,
@@ -102,7 +111,9 @@ impl App {
                 volume: INITIAL_VOLUME,
                 current_position: Duration::ZERO,
                 current_duration: None,
-                latest_bars: vec![0; DEFAULT_BIN_COUNT],
+                latest_bars: zero_bars.clone(),
+                visual_bars: zero_bars.clone(),
+                peak_hold_bars: zero_bars,
                 message: "No playable tracks found in the directory".to_string(),
                 should_quit: false,
                 tick_rate,
@@ -115,6 +126,8 @@ impl App {
             .get(current_index)
             .map(|spectrum| spectrum.bars_at(Duration::ZERO))
             .unwrap_or_else(|| vec![0; DEFAULT_BIN_COUNT]);
+        let visual_bars = latest_bars.clone();
+        let peak_hold_bars = latest_bars.clone();
 
         let mut message = format!("Loaded {} tracks", tracks.len());
         if analysis_failures > 0 {
@@ -132,6 +145,8 @@ impl App {
             current_position: Duration::ZERO,
             current_duration: audio.duration(),
             latest_bars,
+            visual_bars,
+            peak_hold_bars,
             message,
             should_quit: false,
             tick_rate,
@@ -185,6 +200,7 @@ impl App {
             self.volume = audio.volume();
 
             self.refresh_spectrum();
+            self.update_visual_dynamics();
         }
     }
 
@@ -262,6 +278,7 @@ impl App {
                 self.current_duration = audio.duration();
                 self.is_paused = false;
                 self.refresh_spectrum();
+                self.reset_visual_state();
 
                 let title = self
                     .current_track()
@@ -293,6 +310,7 @@ impl App {
                 self.current_duration = audio.duration();
                 self.is_paused = false;
                 self.refresh_spectrum();
+                self.reset_visual_state();
 
                 let title = self
                     .current_track()
@@ -312,6 +330,43 @@ impl App {
             .get(self.current_index)
             .map(|spectrum| spectrum.bars_at(self.current_position))
             .unwrap_or_else(|| vec![0; DEFAULT_BIN_COUNT]);
+    }
+
+    fn reset_visual_state(&mut self) {
+        self.visual_bars = self.latest_bars.clone();
+        self.peak_hold_bars = self.latest_bars.clone();
+    }
+
+    fn update_visual_dynamics(&mut self) {
+        if self.visual_bars.len() != self.latest_bars.len()
+            || self.peak_hold_bars.len() != self.latest_bars.len()
+        {
+            self.reset_visual_state();
+            return;
+        }
+
+        for index in 0..self.latest_bars.len() {
+            let raw = self.latest_bars[index] as f32;
+            let previous = self.visual_bars[index] as f32;
+            let smoothing = if raw >= previous {
+                SMOOTH_ATTACK
+            } else {
+                SMOOTH_DECAY
+            };
+
+            let smoothed = previous + (raw - previous) * smoothing;
+            let smoothed_value = smoothed.round().clamp(0.0, 100.0) as u64;
+            self.visual_bars[index] = smoothed_value;
+
+            let current_peak = self.peak_hold_bars[index];
+            self.peak_hold_bars[index] = if smoothed_value >= current_peak {
+                smoothed_value
+            } else {
+                current_peak
+                    .saturating_sub(PEAK_FALLOFF)
+                    .max(smoothed_value)
+            };
+        }
     }
 }
 
