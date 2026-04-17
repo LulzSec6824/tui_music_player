@@ -1,22 +1,21 @@
 use std::{
     fs,
-    fs::File,
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rodio::{Decoder, Source};
-use walkdir::WalkDir;
 
 use crate::{
     audio::{AudioEngine, AudioTrack},
+    lyrics::{self, LyricsPayload, SyncedLyricLine},
+    online::{DownloadedTrack, OnlineWorker, SearchRequest, WorkerEvent},
     spectrum::{TrackSpectrum, precompute_track_spectrum},
 };
 
-const SUPPORTED_EXTENSIONS: [&str; 8] = ["mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "aiff"];
-const INITIAL_VOLUME: f32 = 0.5;
+const INITIAL_VOLUME: f32 = 1.0;
 const SEEK_STEP_SECONDS: i64 = 5;
 const VOLUME_STEP: f32 = 0.05;
 const DEFAULT_BIN_COUNT: usize = 56;
@@ -28,21 +27,109 @@ const PEAK_FALLOFF: u64 = 2;
 pub struct Track {
     pub path: PathBuf,
     pub title: String,
+    pub artist: Option<String>,
+    pub source_url: Option<String>,
     pub duration: Option<Duration>,
+    pub is_temporary: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UiMode {
-    Explorer,
+    Search,
     Player,
 }
 
-#[derive(Clone, Debug)]
-pub struct ExplorerEntry {
-    pub path: PathBuf,
-    pub name: String,
-    pub is_dir: bool,
-    pub is_parent: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlayerView {
+    Spectrum,
+    Lyrics,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SearchJobState {
+    Idle,
+    Working { query: String, stage: String },
+    Failed { query: String, error: String },
+    Ready { query: String, title: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SearchInput {
+    text: String,
+    cursor: usize,
+}
+
+impl SearchInput {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+        }
+    }
+
+    fn set_text(&mut self, text: String) {
+        self.text = text;
+        self.cursor = self.char_count();
+    }
+
+    fn char_count(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    fn byte_index_for_char(&self, char_index: usize) -> usize {
+        if char_index == 0 {
+            return 0;
+        }
+
+        self.text
+            .char_indices()
+            .nth(char_index)
+            .map(|(byte_index, _)| byte_index)
+            .unwrap_or(self.text.len())
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        let byte_index = self.byte_index_for_char(self.cursor);
+        self.text.insert(byte_index, ch);
+        self.cursor += 1;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+
+        let end = self.byte_index_for_char(self.cursor);
+        let start = self.byte_index_for_char(self.cursor.saturating_sub(1));
+        self.text.replace_range(start..end, "");
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    fn delete(&mut self) {
+        if self.cursor >= self.char_count() {
+            return;
+        }
+
+        let start = self.byte_index_for_char(self.cursor);
+        let end = self.byte_index_for_char(self.cursor + 1);
+        self.text.replace_range(start..end, "");
+    }
+
+    fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    fn move_right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.char_count());
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.char_count();
+    }
 }
 
 pub struct App {
@@ -59,24 +146,24 @@ pub struct App {
     pub should_quit: bool,
     pub tick_rate: Duration,
     ui_mode: UiMode,
-    explorer_path: PathBuf,
-    explorer_entries: Vec<ExplorerEntry>,
-    explorer_index: usize,
+    player_view: PlayerView,
+    search_input: SearchInput,
+    search_state: SearchJobState,
+    active_job_id: Option<u64>,
+    next_job_id: u64,
+    lyrics: LyricsPayload,
     spectrum_cache: Vec<TrackSpectrum>,
     audio: Option<AudioEngine>,
+    worker: Option<OnlineWorker>,
+    tracked_temp_files: Vec<PathBuf>,
 }
 
 impl App {
-    pub fn new(directory: &Path, tick_rate: Duration) -> Result<Self> {
-        if !directory.exists() {
-            return Err(anyhow!("directory does not exist: {}", directory.display()));
-        }
-        if !directory.is_dir() {
-            return Err(anyhow!("path is not a directory: {}", directory.display()));
-        }
-
+    pub fn new(tick_rate: Duration) -> Result<Self> {
+        let worker = OnlineWorker::spawn().context("failed to start online worker")?;
         let zero_bars = vec![0; DEFAULT_BIN_COUNT];
-        let mut app = Self {
+
+        Ok(Self {
             tracks: Vec::new(),
             current_index: 0,
             is_paused: true,
@@ -86,91 +173,79 @@ impl App {
             latest_bars: zero_bars.clone(),
             visual_bars: zero_bars.clone(),
             peak_hold_bars: zero_bars,
-            message: "Choose a song and press Enter to start playback".to_string(),
+            message: "Type a song name and press Enter to search online".to_string(),
             should_quit: false,
             tick_rate,
-            ui_mode: UiMode::Explorer,
-            explorer_path: directory.to_path_buf(),
-            explorer_entries: Vec::new(),
-            explorer_index: 0,
+            ui_mode: UiMode::Search,
+            player_view: PlayerView::Spectrum,
+            search_input: SearchInput::new(),
+            search_state: SearchJobState::Idle,
+            active_job_id: None,
+            next_job_id: 1,
+            lyrics: LyricsPayload::Missing,
             spectrum_cache: Vec::new(),
             audio: None,
-        };
-
-        app.refresh_explorer_entries_with_preferred(None)?;
-        if app.explorer_entries.is_empty() {
-            app.message = format!(
-                "No folders or supported audio files found in {}",
-                app.explorer_path.display()
-            );
-        }
-
-        Ok(app)
+            worker: Some(worker),
+            tracked_temp_files: Vec::new(),
+        })
     }
 
     pub fn ui_mode(&self) -> UiMode {
         self.ui_mode
     }
 
-    pub fn explorer_path(&self) -> &Path {
-        &self.explorer_path
-    }
-
-    pub fn explorer_entries(&self) -> &[ExplorerEntry] {
-        &self.explorer_entries
-    }
-
-    pub fn explorer_index(&self) -> usize {
-        self.explorer_index
-    }
-
-    pub fn handle_key(&mut self, key: KeyEvent) {
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
-        {
-            self.should_quit = true;
-            return;
-        }
-
-        if matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')) {
-            self.should_quit = true;
-            return;
-        }
-
-        match self.ui_mode {
-            UiMode::Explorer => self.handle_explorer_key(key.code),
-            UiMode::Player => self.handle_player_key(key.code),
-        }
-    }
-
-    pub fn tick(&mut self) {
-        let should_auto_advance = self
-            .audio
-            .as_ref()
-            .is_some_and(|audio| audio.has_tracks() && audio.is_finished());
-
-        if should_auto_advance {
-            self.next_track(true);
-        }
-
-        if let Some(audio) = self.audio.as_ref() {
-            self.current_index = audio.current_index();
-            self.current_position = audio.current_position();
-            self.current_duration = audio.duration().or_else(|| {
-                self.tracks
-                    .get(self.current_index)
-                    .and_then(|track| track.duration)
-            });
-            self.is_paused = audio.is_paused();
-            self.volume = audio.volume();
-
-            self.refresh_spectrum();
-            self.update_visual_dynamics();
-        }
+    pub fn player_view(&self) -> PlayerView {
+        self.player_view
     }
 
     pub fn current_track(&self) -> Option<&Track> {
         self.tracks.get(self.current_index)
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.search_input.text
+    }
+
+    pub fn search_cursor(&self) -> usize {
+        self.search_input.cursor
+    }
+
+    pub fn search_status_line(&self) -> String {
+        match &self.search_state {
+            SearchJobState::Idle => "Idle: enter a query and press Enter".to_string(),
+            SearchJobState::Working { query, stage } => {
+                format!("Searching '{query}': {stage}")
+            }
+            SearchJobState::Failed { query, error } => {
+                format!("Search failed for '{query}': {error}")
+            }
+            SearchJobState::Ready { query, title } => {
+                format!("Ready: '{query}' -> '{title}'")
+            }
+        }
+    }
+
+    pub fn lyrics_payload(&self) -> &LyricsPayload {
+        &self.lyrics
+    }
+
+    pub fn synced_lyrics(&self) -> Option<&[SyncedLyricLine]> {
+        match &self.lyrics {
+            LyricsPayload::Synced { lines, .. } => Some(lines),
+            _ => None,
+        }
+    }
+
+    pub fn plain_lyrics(&self) -> Option<&[String]> {
+        match &self.lyrics {
+            LyricsPayload::Plain { lines, .. } => Some(lines),
+            _ => None,
+        }
+    }
+
+    pub fn active_synced_lyric_index(&self) -> Option<usize> {
+        let lines = self.synced_lyrics()?;
+        lyrics::active_line_index(lines, self.current_position)
     }
 
     pub fn progress_ratio(&self) -> f64 {
@@ -193,135 +268,196 @@ impl App {
         (VOLUME_STEP * 100.0).round() as u64
     }
 
-    fn handle_player_key(&mut self, code: KeyCode) {
-        match code {
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            self.should_quit = true;
+            return;
+        }
+
+        if matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')) {
+            self.should_quit = true;
+            return;
+        }
+
+        match self.ui_mode {
+            UiMode::Search => self.handle_search_key(key),
+            UiMode::Player => self.handle_player_key(key),
+        }
+    }
+
+    pub fn tick(&mut self) {
+        self.poll_worker_events();
+
+        let finished = self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.has_tracks() && audio.is_finished());
+        if finished {
+            self.on_track_finished();
+        }
+
+        if let Some(audio) = self.audio.as_ref() {
+            self.current_index = audio.current_index();
+            self.current_position = audio.current_position();
+            self.current_duration = audio.duration().or_else(|| {
+                self.tracks
+                    .get(self.current_index)
+                    .and_then(|track| track.duration)
+            });
+            self.is_paused = audio.is_paused();
+            self.volume = audio.volume();
+
+            self.refresh_spectrum();
+            self.update_visual_dynamics();
+        }
+    }
+
+    fn handle_player_key(&mut self, key: KeyEvent) {
+        match key.code {
             KeyCode::Char(' ') => self.toggle_pause(),
-            KeyCode::Char('n') | KeyCode::Char('N') => self.next_track(false),
-            KeyCode::Char('p') | KeyCode::Char('P') => self.previous_track(),
-            KeyCode::Char('l') | KeyCode::Char('L') => self.open_explorer(),
             KeyCode::Left => self.seek(-SEEK_STEP_SECONDS),
             KeyCode::Right => self.seek(SEEK_STEP_SECONDS),
             KeyCode::Up => self.adjust_volume(VOLUME_STEP),
             KeyCode::Down => self.adjust_volume(-VOLUME_STEP),
+            KeyCode::Char('c') | KeyCode::Char('C') => self.toggle_player_view(),
+            KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char('/') => {
+                self.ui_mode = UiMode::Search;
+                self.message = "Search panel opened".to_string();
+            }
             _ => {}
         }
     }
 
-    fn handle_explorer_key(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Up => self.move_explorer_selection(-1),
-            KeyCode::Down => self.move_explorer_selection(1),
-            KeyCode::Left => self.enter_parent_directory(),
-            KeyCode::Right | KeyCode::Enter => self.activate_explorer_selection(),
-            KeyCode::Esc => self.cancel_explorer(),
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => self.submit_search(),
+            KeyCode::Esc => {
+                if self.audio.is_some() {
+                    self.ui_mode = UiMode::Player;
+                    self.message = "Returned to player".to_string();
+                }
+            }
+            KeyCode::Backspace => self.search_input.backspace(),
+            KeyCode::Delete => self.search_input.delete(),
+            KeyCode::Left => self.search_input.move_left(),
+            KeyCode::Right => self.search_input.move_right(),
+            KeyCode::Home => self.search_input.move_home(),
+            KeyCode::End => self.search_input.move_end(),
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.search_input.insert_char(character)
+            }
             _ => {}
         }
     }
 
-    fn open_explorer(&mut self) {
-        let preferred = self.current_track().map(|track| track.path.clone());
-        if let Some(track_directory) = preferred.as_ref().and_then(|path| path.parent()) {
-            self.explorer_path = track_directory.to_path_buf();
-        }
-
-        if let Err(error) = self.refresh_explorer_entries_with_preferred(preferred.as_deref()) {
-            self.message = format!("Explorer refresh failed: {error}");
+    fn submit_search(&mut self) {
+        let query = self.search_input.text.trim().to_string();
+        if query.is_empty() {
+            self.message = "Search query is empty".to_string();
             return;
         }
 
-        self.ui_mode = UiMode::Explorer;
-        self.message = "Explorer opened: choose a song or press Esc to return".to_string();
-    }
-
-    fn cancel_explorer(&mut self) {
-        if self.audio.is_some() {
-            self.ui_mode = UiMode::Player;
-            self.message = "Returned to player".to_string();
-        } else {
-            self.message = "Select a song to begin playback".to_string();
-        }
-    }
-
-    fn move_explorer_selection(&mut self, delta: isize) {
-        if self.explorer_entries.is_empty() {
-            return;
-        }
-
-        let last_index = self.explorer_entries.len().saturating_sub(1);
-        if delta.is_negative() {
-            self.explorer_index = self.explorer_index.saturating_sub(delta.unsigned_abs());
-        } else {
-            self.explorer_index = (self.explorer_index + delta as usize).min(last_index);
-        }
-    }
-
-    fn enter_parent_directory(&mut self) {
-        let Some(parent) = self.explorer_path.parent() else {
+        let Some(worker) = self.worker.as_ref() else {
+            self.message = "Online worker is unavailable".to_string();
             return;
         };
 
-        let previous_directory = self.explorer_path.clone();
-        self.explorer_path = parent.to_path_buf();
+        let job_id = self.next_job_id;
+        self.next_job_id = self.next_job_id.saturating_add(1);
 
-        if let Err(error) =
-            self.refresh_explorer_entries_with_preferred(Some(previous_directory.as_path()))
-        {
-            self.message = format!("Explorer navigation failed: {error}");
-        }
-    }
-
-    fn activate_explorer_selection(&mut self) {
-        let Some(entry) = self.explorer_entries.get(self.explorer_index).cloned() else {
-            return;
-        };
-
-        if entry.is_dir {
-            let previous_directory = self.explorer_path.clone();
-            self.explorer_path = entry.path;
-
-            let preferred = if entry.is_parent {
-                Some(previous_directory.as_path())
-            } else {
-                None
+        if let Err(error) = worker.submit(SearchRequest {
+            job_id,
+            query: query.clone(),
+        }) {
+            self.search_state = SearchJobState::Failed {
+                query,
+                error: error.to_string(),
             };
+            self.message = "Unable to queue search request".to_string();
+            return;
+        }
 
-            if let Err(error) = self.refresh_explorer_entries_with_preferred(preferred) {
-                self.message = format!("Explorer navigation failed: {error}");
+        self.active_job_id = Some(job_id);
+        self.search_state = SearchJobState::Working {
+            query: query.clone(),
+            stage: "Queued".to_string(),
+        };
+        self.search_input.set_text(query.clone());
+        self.ui_mode = UiMode::Search;
+        self.message = format!("Searching '{query}'...");
+    }
+
+    fn poll_worker_events(&mut self) {
+        let mut events = Vec::new();
+        if let Some(worker) = self.worker.as_ref() {
+            while let Some(event) = worker.try_recv() {
+                events.push(event);
             }
-        } else {
-            self.select_and_play(entry.path);
+        }
+
+        for event in events {
+            self.apply_worker_event(event);
         }
     }
 
-    fn select_and_play(&mut self, selected_path: PathBuf) {
-        let Some(directory) = selected_path.parent() else {
-            self.message = "Unable to determine selected file directory".to_string();
-            return;
-        };
-        let directory = directory.to_path_buf();
-
-        let tracks = match scan_tracks(&directory) {
-            Ok(tracks) => tracks,
-            Err(error) => {
-                self.message = format!("Track scan failed: {error}");
-                return;
-            }
-        };
-
-        if tracks.is_empty() {
-            self.message = format!(
-                "No supported audio files found under {}",
-                directory.display()
-            );
-            return;
+    fn apply_worker_event(&mut self, event: WorkerEvent) {
+        if let Some(next_state) =
+            transition_search_state(&self.search_state, self.active_job_id, &event)
+        {
+            self.search_state = next_state;
         }
 
-        let Some(selected_index) = tracks.iter().position(|track| track.path == selected_path)
-        else {
-            self.message = "Selected file was not found in refreshed playlist".to_string();
-            return;
+        match event {
+            WorkerEvent::Status { job_id, stage } => {
+                if Some(job_id) == self.active_job_id {
+                    self.message = stage;
+                }
+            }
+            WorkerEvent::Completed { job_id, result } => {
+                if Some(job_id) != self.active_job_id {
+                    return;
+                }
+
+                self.active_job_id = None;
+
+                match result {
+                    Ok(downloaded) => {
+                        if let Err(error) = self.load_downloaded_track(downloaded) {
+                            let query = current_query_for_state(&self.search_state);
+                            let details = format!("{error:#}");
+                            self.search_state = SearchJobState::Failed {
+                                query,
+                                error: details.clone(),
+                            };
+                            self.message = format!("Failed to start playback: {details}");
+                        }
+                    }
+                    Err(error_message) => {
+                        self.message = format!("Search failed: {error_message}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn load_downloaded_track(&mut self, downloaded: DownloadedTrack) -> Result<()> {
+        self.stop_audio_and_cleanup_current_temp();
+
+        let track = Track {
+            path: downloaded.audio_path.clone(),
+            title: downloaded.title.clone(),
+            artist: downloaded.artist.clone(),
+            source_url: Some(downloaded.source_url.clone()),
+            duration: downloaded.duration,
+            is_temporary: true,
         };
 
+        let tracks = vec![track.clone()];
         let (spectrum_cache, analysis_failures) = build_spectrum_cache(&tracks);
 
         let audio_tracks = tracks
@@ -332,116 +468,163 @@ impl App {
             })
             .collect();
 
-        let mut audio = match AudioEngine::new(audio_tracks, self.volume) {
-            Ok(audio) => audio,
-            Err(error) => {
-                self.message = format!("Audio initialization failed: {error}");
-                return;
-            }
-        };
-
-        if let Err(error) = audio.play_index(selected_index) {
-            self.message = format!("Failed to play selected track: {error}");
-            return;
-        }
+        let mut audio = AudioEngine::new(audio_tracks, self.volume)
+            .context("audio initialization failed for downloaded track")?;
+        audio
+            .play_index(0)
+            .context("unable to begin playback for downloaded track")?;
 
         let latest_bars = spectrum_cache
-            .get(selected_index)
+            .first()
             .map(|spectrum| spectrum.bars_at(Duration::ZERO))
             .unwrap_or_else(|| vec![0; DEFAULT_BIN_COUNT]);
 
         self.tracks = tracks;
-        self.current_index = selected_index;
+        self.current_index = 0;
+        self.current_position = Duration::ZERO;
+        self.current_duration = track.duration;
         self.is_paused = false;
         self.volume = audio.volume();
-        self.current_position = Duration::ZERO;
-        self.current_duration = audio.duration().or_else(|| {
-            self.tracks
-                .get(self.current_index)
-                .and_then(|track| track.duration)
-        });
         self.latest_bars = latest_bars.clone();
         self.visual_bars = latest_bars.clone();
         self.peak_hold_bars = latest_bars;
         self.spectrum_cache = spectrum_cache;
         self.audio = Some(audio);
+        self.lyrics = downloaded.lyrics;
         self.ui_mode = UiMode::Player;
+        self.player_view = if matches!(self.lyrics, LyricsPayload::Plain { .. }) {
+            PlayerView::Lyrics
+        } else {
+            PlayerView::Spectrum
+        };
 
-        self.explorer_path = directory;
-        let explorer_refresh_error = self
-            .refresh_explorer_entries_with_preferred(Some(selected_path.as_path()))
-            .err();
+        self.track_temp_file(track.path.clone());
 
-        let title = self
-            .current_track()
-            .map(|track| track.title.as_str())
-            .unwrap_or("Unknown");
-        self.message = format!("Playing: {title}");
+        let lyric_mode = match &self.lyrics {
+            LyricsPayload::Synced { .. } => "synced lyrics",
+            LyricsPayload::Plain { .. } => "plain lyrics",
+            LyricsPayload::Missing => "no lyrics",
+        };
 
+        self.message = format!("Playing: {} ({lyric_mode})", track.title);
         if analysis_failures > 0 {
-            self.message.push_str(&format!(
-                " ({} spectrum cache fallback(s))",
-                analysis_failures
-            ));
+            self.message
+                .push_str(&format!(" | spectrum fallback: {analysis_failures}"));
         }
 
-        if let Some(error) = explorer_refresh_error {
-            self.message
-                .push_str(&format!(" | Explorer refresh failed: {error}"));
+        Ok(())
+    }
+
+    fn stop_audio_and_cleanup_current_temp(&mut self) {
+        self.audio = None;
+
+        let previous_temp_path = self
+            .current_track()
+            .and_then(|track| track.is_temporary.then(|| track.path.clone()));
+
+        if let Some(path) = previous_temp_path {
+            let _ = remove_tracked_temp_file(&path, &mut self.tracked_temp_files);
+        }
+
+        self.tracks.clear();
+        self.spectrum_cache.clear();
+        self.current_index = 0;
+        self.current_position = Duration::ZERO;
+        self.current_duration = None;
+        self.lyrics = LyricsPayload::Missing;
+        self.reset_visual_state();
+    }
+
+    fn on_track_finished(&mut self) {
+        let finished_track = self.current_track().cloned();
+        self.audio = None;
+
+        self.tracks.clear();
+        self.spectrum_cache.clear();
+        self.current_index = 0;
+        self.current_position = Duration::ZERO;
+        self.current_duration = None;
+        self.is_paused = true;
+        self.lyrics = LyricsPayload::Missing;
+        self.reset_visual_state();
+        self.ui_mode = UiMode::Search;
+
+        if let Some(track) = finished_track {
+            if track.is_temporary {
+                match remove_tracked_temp_file(&track.path, &mut self.tracked_temp_files) {
+                    Ok(()) => {
+                        self.message = format!(
+                            "Playback finished. Temporary file cleaned for '{}'",
+                            track.title
+                        );
+                    }
+                    Err(error) => {
+                        self.message = format!(
+                            "Playback finished, but cleanup failed for '{}': {error}",
+                            track.title
+                        );
+                    }
+                }
+            } else {
+                self.message = format!("Playback finished: {}", track.title);
+            }
         }
     }
 
-    fn refresh_explorer_entries_with_preferred(&mut self, preferred: Option<&Path>) -> Result<()> {
-        let previous_selection = self
-            .explorer_entries
-            .get(self.explorer_index)
-            .map(|entry| entry.path.clone());
-
-        self.explorer_entries = load_explorer_entries(&self.explorer_path)?;
-
-        if self.explorer_entries.is_empty() {
-            self.explorer_index = 0;
-            return Ok(());
+    fn track_temp_file(&mut self, path: PathBuf) {
+        if !self
+            .tracked_temp_files
+            .iter()
+            .any(|existing| existing == &path)
+        {
+            self.tracked_temp_files.push(path);
         }
+    }
 
-        let target = preferred.map(Path::to_path_buf).or(previous_selection);
+    fn cleanup_all_temp_files(&mut self) {
+        let files = self.tracked_temp_files.clone();
+        for path in files {
+            let _ = remove_tracked_temp_file(&path, &mut self.tracked_temp_files);
+        }
+    }
 
-        if let Some(target_path) = target {
-            if let Some(index) = self
-                .explorer_entries
-                .iter()
-                .position(|entry| entry.path == target_path)
-            {
-                self.explorer_index = index;
-                return Ok(());
+    fn toggle_player_view(&mut self) {
+        self.player_view = match self.player_view {
+            PlayerView::Spectrum => PlayerView::Lyrics,
+            PlayerView::Lyrics => PlayerView::Spectrum,
+        };
+
+        self.message = match self.player_view {
+            PlayerView::Spectrum => "Switched to spectrum view".to_string(),
+            PlayerView::Lyrics => {
+                if self.lyrics.is_missing() {
+                    "Switched to lyrics view (no lyrics available)".to_string()
+                } else {
+                    format!("Switched to lyrics view ({})", self.lyrics.source_label())
+                }
             }
-        }
-
-        self.explorer_index = self
-            .explorer_index
-            .min(self.explorer_entries.len().saturating_sub(1));
-        Ok(())
+        };
     }
 
     fn toggle_pause(&mut self) {
         let Some(audio) = self.audio.as_ref() else {
-            self.message = "No audio engine active".to_string();
+            self.message = "No active playback".to_string();
             return;
         };
 
         audio.toggle_pause();
         self.is_paused = audio.is_paused();
 
-        if self.is_paused {
-            self.message = "Paused".to_string();
+        self.message = if self.is_paused {
+            "Paused".to_string()
         } else {
-            self.message = "Playing".to_string();
-        }
+            "Playing".to_string()
+        };
     }
 
     fn seek(&mut self, delta_seconds: i64) {
         let Some(audio) = self.audio.as_ref() else {
-            self.message = "No audio engine active".to_string();
+            self.message = "No active playback".to_string();
             return;
         };
 
@@ -452,71 +635,12 @@ impl App {
 
     fn adjust_volume(&mut self, delta: f32) {
         let Some(audio) = self.audio.as_mut() else {
-            self.message = "No audio engine active".to_string();
+            self.message = "No active playback".to_string();
             return;
         };
 
         self.volume = audio.volume_delta(delta);
-        self.message = format!("Volume {:.0}%", self.volume * 100.0);
-    }
-
-    fn next_track(&mut self, auto_advanced: bool) {
-        let Some(audio) = self.audio.as_mut() else {
-            self.message = "No audio engine active".to_string();
-            return;
-        };
-
-        match audio.next() {
-            Ok(index) => {
-                self.current_index = index;
-                self.current_position = Duration::ZERO;
-                self.current_duration = audio.duration();
-                self.is_paused = false;
-                self.refresh_spectrum();
-                self.reset_visual_state();
-
-                let title = self
-                    .current_track()
-                    .map(|track| track.title.as_str())
-                    .unwrap_or("Unknown");
-
-                if auto_advanced {
-                    self.message = format!("Auto-next: {title}");
-                } else {
-                    self.message = format!("Next: {title}");
-                }
-            }
-            Err(error) => {
-                self.message = format!("Next track failed: {error}");
-            }
-        }
-    }
-
-    fn previous_track(&mut self) {
-        let Some(audio) = self.audio.as_mut() else {
-            self.message = "No audio engine active".to_string();
-            return;
-        };
-
-        match audio.previous() {
-            Ok(index) => {
-                self.current_index = index;
-                self.current_position = Duration::ZERO;
-                self.current_duration = audio.duration();
-                self.is_paused = false;
-                self.refresh_spectrum();
-                self.reset_visual_state();
-
-                let title = self
-                    .current_track()
-                    .map(|track| track.title.as_str())
-                    .unwrap_or("Unknown");
-                self.message = format!("Previous: {title}");
-            }
-            Err(error) => {
-                self.message = format!("Previous track failed: {error}");
-            }
-        }
+        self.message = format!("Volume: {:.0}%", self.volume * 100.0);
     }
 
     fn refresh_spectrum(&mut self) {
@@ -528,15 +652,17 @@ impl App {
     }
 
     fn reset_visual_state(&mut self) {
-        self.visual_bars = self.latest_bars.clone();
-        self.peak_hold_bars = self.latest_bars.clone();
+        self.latest_bars = vec![0; DEFAULT_BIN_COUNT];
+        self.visual_bars = vec![0; DEFAULT_BIN_COUNT];
+        self.peak_hold_bars = vec![0; DEFAULT_BIN_COUNT];
     }
 
     fn update_visual_dynamics(&mut self) {
         if self.visual_bars.len() != self.latest_bars.len()
             || self.peak_hold_bars.len() != self.latest_bars.len()
         {
-            self.reset_visual_state();
+            self.visual_bars = self.latest_bars.clone();
+            self.peak_hold_bars = self.latest_bars.clone();
             return;
         }
 
@@ -565,6 +691,17 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        self.audio = None;
+        self.cleanup_all_temp_files();
+
+        if let Some(worker) = self.worker.as_mut() {
+            worker.shutdown();
+        }
+    }
+}
+
 fn build_spectrum_cache(tracks: &[Track]) -> (Vec<TrackSpectrum>, usize) {
     let mut spectrum_cache = Vec::with_capacity(tracks.len());
     let mut analysis_failures = 0usize;
@@ -582,143 +719,183 @@ fn build_spectrum_cache(tracks: &[Track]) -> (Vec<TrackSpectrum>, usize) {
     (spectrum_cache, analysis_failures)
 }
 
-fn load_explorer_entries(directory: &Path) -> Result<Vec<ExplorerEntry>> {
-    if !directory.exists() {
-        return Err(anyhow!("directory does not exist: {}", directory.display()));
+fn remove_tracked_temp_file(path: &Path, tracked: &mut Vec<PathBuf>) -> Result<()> {
+    tracked.retain(|tracked_path| tracked_path != path);
+
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(anyhow!(
+            "failed to remove temporary file {}: {error}",
+            path.display()
+        )),
     }
-    if !directory.is_dir() {
-        return Err(anyhow!("path is not a directory: {}", directory.display()));
+}
+
+fn current_query_for_state(state: &SearchJobState) -> String {
+    match state {
+        SearchJobState::Working { query, .. }
+        | SearchJobState::Failed { query, .. }
+        | SearchJobState::Ready { query, .. } => query.clone(),
+        SearchJobState::Idle => String::new(),
     }
+}
 
-    let mut entries = Vec::new();
+fn transition_search_state(
+    state: &SearchJobState,
+    active_job_id: Option<u64>,
+    event: &WorkerEvent,
+) -> Option<SearchJobState> {
+    match event {
+        WorkerEvent::Status { job_id, stage } => {
+            if Some(*job_id) != active_job_id {
+                return None;
+            }
 
-    if let Some(parent) = directory.parent() {
-        entries.push(ExplorerEntry {
-            path: parent.to_path_buf(),
-            name: "..".to_string(),
-            is_dir: true,
-            is_parent: true,
-        });
-    }
+            Some(SearchJobState::Working {
+                query: current_query_for_state(state),
+                stage: stage.clone(),
+            })
+        }
+        WorkerEvent::Completed { job_id, result } => {
+            if Some(*job_id) != active_job_id {
+                return None;
+            }
 
-    let read_dir = fs::read_dir(directory)
-        .with_context(|| format!("unable to read directory: {}", directory.display()))?;
-
-    for entry_result in read_dir {
-        let entry = entry_result?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        let name = entry.file_name().to_string_lossy().to_string();
-
-        if file_type.is_dir() {
-            entries.push(ExplorerEntry {
-                path,
-                name,
-                is_dir: true,
-                is_parent: false,
-            });
-        } else if file_type.is_file() && is_supported_audio(&path) {
-            entries.push(ExplorerEntry {
-                path,
-                name,
-                is_dir: false,
-                is_parent: false,
-            });
+            match result {
+                Ok(downloaded) => Some(SearchJobState::Ready {
+                    query: downloaded.query.clone(),
+                    title: downloaded.title.clone(),
+                }),
+                Err(error) => Some(SearchJobState::Failed {
+                    query: current_query_for_state(state),
+                    error: error.clone(),
+                }),
+            }
         }
     }
+}
 
-    entries.sort_by(|left, right| {
-        let left_group = if left.is_parent {
-            0u8
-        } else if left.is_dir {
-            1u8
-        } else {
-            2u8
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn unique_temp_path(label: &str) -> PathBuf {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_nanos();
+        std::env::temp_dir().join(format!("tui_music_player_{label}_{suffix}.tmp"))
+    }
+
+    #[test]
+    fn state_transition_updates_to_working_for_active_status_event() {
+        let current = SearchJobState::Working {
+            query: "shape of you".to_string(),
+            stage: "Queued".to_string(),
         };
-        let right_group = if right.is_parent {
-            0u8
-        } else if right.is_dir {
-            1u8
-        } else {
-            2u8
+
+        let event = WorkerEvent::Status {
+            job_id: 4,
+            stage: "Downloading".to_string(),
         };
 
-        left_group
-            .cmp(&right_group)
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-    });
+        let next = transition_search_state(&current, Some(4), &event).expect("expected update");
 
-    Ok(entries)
-}
-
-pub fn scan_tracks(directory: &Path) -> Result<Vec<Track>> {
-    if !directory.exists() {
-        return Err(anyhow!("directory does not exist: {}", directory.display()));
-    }
-    if !directory.is_dir() {
-        return Err(anyhow!("path is not a directory: {}", directory.display()));
+        assert_eq!(
+            next,
+            SearchJobState::Working {
+                query: "shape of you".to_string(),
+                stage: "Downloading".to_string(),
+            }
+        );
     }
 
-    let mut tracks = Vec::new();
+    #[test]
+    fn state_transition_handles_success_and_failure() {
+        let current = SearchJobState::Working {
+            query: "numb".to_string(),
+            stage: "Searching".to_string(),
+        };
 
-    for entry in WalkDir::new(directory).follow_links(false) {
-        let entry = entry?;
-        if !entry.file_type().is_file() {
-            continue;
+        let success = WorkerEvent::Completed {
+            job_id: 2,
+            result: Ok(DownloadedTrack {
+                query: "numb".to_string(),
+                title: "Numb".to_string(),
+                artist: Some("Linkin Park".to_string()),
+                source_url: "https://youtube.com/watch?v=kXYiU_JCYtU".to_string(),
+                duration: Some(Duration::from_secs(185)),
+                audio_path: PathBuf::from("/tmp/placeholder.m4a"),
+                lyrics: LyricsPayload::Missing,
+            }),
+        };
+
+        let failure = WorkerEvent::Completed {
+            job_id: 2,
+            result: Err("network error".to_string()),
+        };
+
+        let success_state =
+            transition_search_state(&current, Some(2), &success).expect("success update");
+        let failure_state =
+            transition_search_state(&current, Some(2), &failure).expect("failure update");
+
+        assert_eq!(
+            success_state,
+            SearchJobState::Ready {
+                query: "numb".to_string(),
+                title: "Numb".to_string(),
+            }
+        );
+        assert_eq!(
+            failure_state,
+            SearchJobState::Failed {
+                query: "numb".to_string(),
+                error: "network error".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn state_transition_ignores_stale_job_events() {
+        let current = SearchJobState::Working {
+            query: "query".to_string(),
+            stage: "Running".to_string(),
+        };
+
+        let event = WorkerEvent::Status {
+            job_id: 99,
+            stage: "Ignored".to_string(),
+        };
+
+        assert!(transition_search_state(&current, Some(1), &event).is_none());
+    }
+
+    #[test]
+    fn temp_cleanup_removes_existing_file() {
+        let path = unique_temp_path("cleanup_existing");
+        fs::write(&path, "temp").expect("failed to create temp file");
+
+        let mut tracked = vec![path.clone()];
+        remove_tracked_temp_file(&path, &mut tracked).expect("cleanup should succeed");
+
+        assert!(!path.exists());
+        assert!(tracked.is_empty());
+    }
+
+    #[test]
+    fn temp_cleanup_tolerates_missing_files() {
+        let path = unique_temp_path("cleanup_missing");
+        if path.exists() {
+            let _ = fs::remove_file(&path);
         }
 
-        let path = entry.into_path();
-        if !is_supported_audio(&path) {
-            continue;
-        }
+        let mut tracked = vec![path.clone()];
+        remove_tracked_temp_file(&path, &mut tracked).expect("missing file should not fail");
 
-        let title = build_title(&path);
-        let duration = probe_duration(&path);
-
-        tracks.push(Track {
-            path,
-            title,
-            duration,
-        });
+        assert!(tracked.is_empty());
     }
-
-    tracks.sort_by(|left, right| {
-        let left_key = left.path.to_string_lossy().to_lowercase();
-        let right_key = right.path.to_string_lossy().to_lowercase();
-        left_key.cmp(&right_key)
-    });
-
-    Ok(tracks)
-}
-
-fn is_supported_audio(path: &Path) -> bool {
-    let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
-        return false;
-    };
-
-    SUPPORTED_EXTENSIONS
-        .iter()
-        .any(|allowed| extension.eq_ignore_ascii_case(allowed))
-}
-
-fn build_title(path: &Path) -> String {
-    let stem = path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .unwrap_or("UNKNOWN TITLE");
-
-    let normalized = stem.replace('_', " ").replace('-', " ");
-    let trimmed = normalized.trim();
-
-    if trimmed.is_empty() {
-        "UNKNOWN TITLE".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn probe_duration(path: &Path) -> Option<Duration> {
-    let file = File::open(path).ok()?;
-    let decoder = Decoder::try_from(file).ok()?;
-    decoder.total_duration()
 }
