@@ -11,7 +11,10 @@ use ratatui::{
     },
 };
 
-use crate::app::{App, UiMode};
+use crate::{
+    app::{App, PlayerView, UiMode},
+    lyrics::LyricsPayload,
+};
 
 const SPECTRUM_PERCENT: u16 = 65;
 const SPECTRUM_MIN_HEIGHT: u16 = 8;
@@ -45,22 +48,104 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
 
     match app.ui_mode() {
-        UiMode::Explorer => render_explorer(frame, app),
+        UiMode::Search => render_search(frame, app),
         UiMode::Player => render_player(frame, app),
     }
 }
 
+fn render_search(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(3),
+        ])
+        .split(area);
+
+    let input_widget = Paragraph::new(app.search_query().to_string())
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Search Query "),
+        )
+        .alignment(Alignment::Left)
+        .style(Style::default().fg(Color::Yellow));
+    frame.render_widget(input_widget, sections[0]);
+
+    let cursor_x = sections[0]
+        .x
+        .saturating_add(1)
+        .saturating_add(app.search_cursor() as u16)
+        .min(
+            sections[0]
+                .x
+                .saturating_add(sections[0].width.saturating_sub(2)),
+        );
+    let cursor_y = sections[0].y.saturating_add(1);
+    frame.set_cursor_position((cursor_x, cursor_y));
+
+    let status_widget = Paragraph::new(app.search_status_line())
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Search Status "),
+        )
+        .alignment(Alignment::Left)
+        .style(Style::default().fg(Color::Cyan));
+    frame.render_widget(status_widget, sections[1]);
+
+    let now_playing = app
+        .current_track()
+        .map(|track| {
+            let artist = track.artist.as_deref().unwrap_or("Unknown artist");
+            let source = track
+                .source_url
+                .as_deref()
+                .unwrap_or("(source unavailable)");
+            format!(
+                "Current track: {} - {}\nSource: {source}",
+                track.title, artist
+            )
+        })
+        .unwrap_or_else(|| "Current track: none".to_string());
+
+    let details = format!("{now_playing}\n\nMessage: {}", app.message);
+    let details_widget = Paragraph::new(details)
+        .block(Block::default().borders(Borders::ALL).title(" Details "))
+        .alignment(Alignment::Left)
+        .style(Style::default().fg(Color::White));
+    frame.render_widget(details_widget, sections[2]);
+
+    let controls = "Type query | Enter: search | Left/Right/Home/End: cursor | Backspace/Delete: edit | Esc: return to player | q or Ctrl+C: quit";
+    let controls_widget = Paragraph::new(controls)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Search Controls "),
+        )
+        .alignment(Alignment::Left)
+        .style(Style::default().fg(Color::Gray));
+    frame.render_widget(controls_widget, sections[3]);
+}
+
 fn render_player(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    let (spectrum_section, footer_sections) = split_layout(area);
+    let (top_section, footer_sections) = split_layout(area);
 
-    let spectrum_data = build_spectrum_chart_data(app, spectrum_section);
-    let spectrum = spectrum_chart_widget(&spectrum_data);
-    frame.render_widget(spectrum, spectrum_section);
+    match app.player_view() {
+        PlayerView::Spectrum => render_spectrum_panel(frame, app, top_section),
+        PlayerView::Lyrics => render_lyrics_panel(frame, app, top_section),
+    }
 
     let title = app
         .current_track()
-        .map(|track| track.title.to_uppercase())
+        .map(|track| {
+            let artist = track.artist.as_deref().unwrap_or("Unknown artist");
+            format!("{} - {}", track.title, artist)
+        })
         .unwrap_or_else(|| "NO TRACK LOADED".to_string());
 
     let title_widget = Paragraph::new(title)
@@ -85,16 +170,15 @@ fn render_player(frame: &mut Frame, app: &App) {
         .label(format!("{elapsed} / {total}"));
     frame.render_widget(progress, footer_sections[1]);
 
-    let status = if app.is_paused { "PAUSED" } else { "PLAYING" };
-    let track_number = if app.tracks.is_empty() {
-        0
-    } else {
-        app.current_index.saturating_add(1)
+    let playback_state = if app.is_paused { "PAUSED" } else { "PLAYING" };
+    let view_label = match app.player_view() {
+        PlayerView::Spectrum => "Spectrum",
+        PlayerView::Lyrics => "Lyrics",
     };
 
+    let lyric_source = app.lyrics_payload().source_label();
     let status_line = format!(
-        "Status: {status} | Track: {track_number}/{} | Volume: {:.0}%",
-        app.tracks.len(),
+        "Status: {playback_state} | Volume: {:.0}% | View: {view_label} | Lyrics: {lyric_source}",
         app.volume * 100.0
     );
 
@@ -104,92 +188,90 @@ fn render_player(frame: &mut Frame, app: &App) {
     frame.render_widget(status_widget, footer_sections[2]);
 
     let controls = format!(
-        "Left/Right: seek -/+{}s | Up/Down: volume +/-{}% | Space: play/pause | n: next | p: previous | l: explorer | q or Ctrl+C: quit",
+        "Left/Right: seek -/+{}s | Up/Down: volume +/-{}% | Space: play/pause | c/C: toggle spectrum/lyrics | s or /: search panel | q or Ctrl+C: quit",
         app.seek_step_seconds(),
         app.volume_step_percent()
     );
 
-    let help_widget = Paragraph::new(controls)
-        .block(Block::default().borders(Borders::ALL).title(" Controls "))
-        .alignment(Alignment::Left)
-        .style(Style::default().fg(Color::Gray));
-    frame.render_widget(help_widget, footer_sections[3]);
-}
-
-fn render_explorer(frame: &mut Frame, app: &App) {
-    let area = frame.area();
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(4),
-            Constraint::Length(3),
-        ])
-        .split(area);
-
-    let path_widget = Paragraph::new(app.explorer_path().display().to_string())
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Explorer Path "),
-        )
-        .alignment(Alignment::Left)
-        .style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        );
-    frame.render_widget(path_widget, sections[0]);
-
-    let explorer_entries = app.explorer_entries();
-    let items: Vec<ListItem> = if explorer_entries.is_empty() {
-        vec![ListItem::new("No directories or supported audio files")]
-    } else {
-        explorer_entries
-            .iter()
-            .map(|entry| {
-                let label = if entry.is_parent {
-                    "[..] parent directory".to_string()
-                } else if entry.is_dir {
-                    format!("[DIR] {}", entry.name)
-                } else {
-                    format!("[FILE] {}", entry.name)
-                };
-
-                ListItem::new(label)
-            })
-            .collect()
-    };
-
-    let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(" Explorer "))
-        .highlight_style(
-            Style::default()
-                .bg(Color::Yellow)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol(">> ");
-
-    let mut state = ListState::default();
-    if !explorer_entries.is_empty() {
-        let selected = app
-            .explorer_index()
-            .min(explorer_entries.len().saturating_sub(1));
-        state.select(Some(selected));
-    }
-    frame.render_stateful_widget(list, sections[1], &mut state);
-
-    let controls = "Up/Down: move | Left: parent | Right/Enter: open/select | Esc: return to player | q or Ctrl+C: quit";
     let controls_widget = Paragraph::new(controls)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Explorer Controls "),
+                .title(" Player Controls "),
         )
         .alignment(Alignment::Left)
         .style(Style::default().fg(Color::Gray));
-    frame.render_widget(controls_widget, sections[2]);
+    frame.render_widget(controls_widget, footer_sections[3]);
+}
+
+fn render_spectrum_panel(frame: &mut Frame, app: &App, area: Rect) {
+    let spectrum_data = build_spectrum_chart_data(app, area);
+    let spectrum = spectrum_chart_widget(&spectrum_data);
+    frame.render_widget(spectrum, area);
+}
+
+fn render_lyrics_panel(frame: &mut Frame, app: &App, area: Rect) {
+    match app.lyrics_payload() {
+        LyricsPayload::Synced { lines, .. } => {
+            if lines.is_empty() {
+                let empty = Paragraph::new("No synced lyrics found")
+                    .block(Block::default().borders(Borders::ALL).title(" Lyrics "))
+                    .alignment(Alignment::Center);
+                frame.render_widget(empty, area);
+                return;
+            }
+
+            let items: Vec<ListItem> = lines
+                .iter()
+                .map(|line| {
+                    let ts = format_duration(Some(line.timestamp));
+                    ListItem::new(format!("[{ts}] {}", line.text))
+                })
+                .collect();
+
+            let list = List::new(items)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Lyrics (Synced) "),
+                )
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol(">> ");
+
+            let mut state = ListState::default();
+            state.select(app.active_synced_lyric_index());
+            frame.render_stateful_widget(list, area, &mut state);
+        }
+        LyricsPayload::Plain { .. } => {
+            let lines = app.plain_lyrics().unwrap_or(&[]);
+            let content = if lines.is_empty() {
+                "No plain lyrics found".to_string()
+            } else {
+                lines.join("\n")
+            };
+
+            let plain = Paragraph::new(content)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Lyrics (Plain) "),
+                )
+                .alignment(Alignment::Left);
+            frame.render_widget(plain, area);
+        }
+        LyricsPayload::Missing => {
+            let missing = Paragraph::new("Lyrics unavailable for this track")
+                .block(Block::default().borders(Borders::ALL).title(" Lyrics "))
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(Color::DarkGray));
+            frame.render_widget(missing, area);
+        }
+    }
 }
 
 fn spectrum_chart_widget<'a>(chart_data: &'a SpectrumChartData) -> Chart<'a> {
@@ -454,7 +536,13 @@ fn format_duration(duration: Option<Duration>) -> String {
     };
 
     let total_seconds = duration.as_secs();
-    let minutes = total_seconds / 60;
+    let hours = total_seconds / 3600;
+    let minutes = (total_seconds % 3600) / 60;
     let seconds = total_seconds % 60;
-    format!("{minutes:02}:{seconds:02}")
+
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
 }

@@ -7,15 +7,20 @@ edition = "2024"
 anyhow = "1.0.102"
 crossterm = "0.29.0"
 ratatui = "0.30.0"
+reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls"] }
 rodio = { version = "0.22.2", features = ["symphonia-all"] }
 rustfft = "6.4.1"
-walkdir = "2.5.0"
-tui-file-explorer = "0.9.8"
+serde = { version = "1.0.228", features = ["derive"] }
+tokio = { version = "1.52.1", features = ["rt", "rt-multi-thread", "time"] }
+yt-dlp = "2.7.2"
+
+[patch.crates-io]
+lofty = { git = "https://github.com/Serial-ATA/lofty-rs", tag = "0.23.3" }
 
 # Optimize for speed and reduce size on release builds
 [profile.release]
 opt-level = "s"  # Optimize for binary size
 strip = true  # Remove debug symbols
-lto = true  # Enables link to optimizations
+lto = true  # Enables link time optimizations
 panic = "abort"  # Strip expensive panic clean-up logic
 codegen-units = 1  # Compile crates one after another so the compiler can optimize better

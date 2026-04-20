@@ -1,15 +1,16 @@
 mod app;
 mod audio;
+mod lyrics;
+mod online;
 mod spectrum;
 mod ui;
 
 use std::{
-    env, io,
-    path::PathBuf,
+    io,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use crossterm::{
     event::{self, Event, KeyEventKind},
     execute,
@@ -31,9 +32,7 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let music_dir = parse_music_directory()?;
-    let mut app = App::new(&music_dir, TICK_RATE)
-        .with_context(|| format!("failed to initialize app from {}", music_dir.display()))?;
+    let mut app = App::new(TICK_RATE).context("failed to initialize app")?;
 
     let mut terminal = init_terminal().context("failed to initialize terminal")?;
 
@@ -41,24 +40,6 @@ fn run() -> Result<()> {
     let restore_result = restore_terminal(&mut terminal);
 
     run_result.and(restore_result)
-}
-
-fn parse_music_directory() -> Result<PathBuf> {
-    let directory = match env::args_os().nth(1) {
-        Some(path) => PathBuf::from(path),
-        None => env::current_dir().context(
-            "failed to resolve current directory; pass one explicitly: cargo run -- <music_directory>",
-        )?,
-    };
-
-    if !directory.exists() {
-        return Err(anyhow!("directory does not exist: {}", directory.display()));
-    }
-    if !directory.is_dir() {
-        return Err(anyhow!("path is not a directory: {}", directory.display()));
-    }
-
-    Ok(directory)
 }
 
 fn init_terminal() -> Result<AppTerminal> {

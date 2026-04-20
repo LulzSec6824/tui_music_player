@@ -20,8 +20,9 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn new(tracks: Vec<AudioTrack>, initial_volume: f32) -> Result<Self> {
-        let stream = DeviceSinkBuilder::open_default_sink()
+        let mut stream = DeviceSinkBuilder::open_default_sink()
             .context("unable to open default audio output stream")?;
+        stream.log_on_drop(false);
         let player = Player::connect_new(stream.mixer());
         let volume = clamp_volume(initial_volume);
         player.set_volume(volume);
@@ -80,6 +81,7 @@ impl AudioEngine {
         }
     }
 
+    #[allow(dead_code)]
     pub fn next(&mut self) -> Result<usize> {
         if self.tracks.is_empty() {
             return Err(anyhow!("cannot advance an empty playlist"));
@@ -89,6 +91,7 @@ impl AudioEngine {
         self.play_index(index)
     }
 
+    #[allow(dead_code)]
     pub fn previous(&mut self) -> Result<usize> {
         if self.tracks.is_empty() {
             return Err(anyhow!("cannot rewind an empty playlist"));
